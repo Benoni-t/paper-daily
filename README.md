@@ -71,7 +71,7 @@ https://Futuresxy.github.io/paper-daily/
 
 GitHub Actions 运行后不会再把 `web/data/*.json` commit 回 `main` 分支。最新论文数据会随 GitHub Pages artifact 发布到网页，同时保存一份到 GitHub Actions cache，下一次运行会先恢复这份缓存再增量更新。
 
-这样可以避免自动更新产生提交、减少 rebase 冲突，也不会让论文数据反复改写仓库历史。注意：Actions cache 属于 GitHub 云端缓存，不适合作为永久数据库；如果你手动清理 Actions cache，下一次运行会从仓库现有数据重新初始化。
+这样可以避免自动更新产生提交、减少 rebase 冲突，也不会让论文数据反复改写仓库历史。注意：Actions cache 不是永久数据库。每次运行从缓存和已部署 Pages 中校验并选择最新一致的双 JSON 快照，采集前后另保存 90 天 artifact。两种在线恢复渠道均不可用时停止而非静默回到仓库旧数据；仅主动 clear_cache=true 可初始化。建议定期将快照另存本地。
 
 ## 第 3 步：配置研究方向
 
@@ -343,7 +343,7 @@ Google Scholar 没有稳定官方公开 API，不建议直接爬网页。直接�
 
 每个来源独立运行。某个来源出现超时、429、503、认证失败或格式错误时，会记录 warning 和 `stats.source_stats`，但不会让整个采集流程崩溃。
 
-如果所有来源都失败，并且已有历史论文数据，系统会保留已有数据，避免网页被清空。
+所有来源均失败时任务会报错并停止，不覆盖历史数据；部分来源失败时保留未完成窗口，下次继续回补。
 
 可选的 Actions Variables / Secrets：
 
@@ -455,9 +455,9 @@ https://你的用户名.github.io/你的仓库名/
 
 ## 之后会自动更新
 
-项目默认每天北京时间 06:00 自动运行一次。
+项目默认每天美国东部时间 21:37 自动运行（通常为意大利次日 03:37），即 arXiv 20:00 发布后 97 分钟；周末继续检查期刊更新。时区感知调度自动适应美国夏令时。
 
-第一次手动运行会初始化最近几天的论文；之后每天定时运行会进入增量模式，只拉取上次成功运行后新增的论文，不会每天把所有历史相关论文重新拉一遍。
+每天增量采集以最近成功的扫描起点、未完成窗口及至少 4 天的重叠/回溯为依据。arXiv 按更新时间降序自动分页；来源失败或分页上限不会推进成功检查点。手动 lookback 是最短回溯窗口，默认 7 天，不清理历史。
 
 网页里可以查看：
 
@@ -481,3 +481,14 @@ python -m http.server 8000 --directory web
 ```text
 http://localhost:8000
 ```
+
+## 采集断档恢复（2026-12）
+
+- 先下载 Pages 的 `data/papers.json` 和 `data/conference_papers.json`，或下载最近的 `paper-history-before-*` / `paper-history-after-*` artifact，保留独立副本。
+- Actions → Paper Daily → Run workflow → `lookback_days=7`、`clear_cache=false`。首次运行新版本也会依据旧快照时间自动覆盖断档。
+- 工作流启用 `PRESERVE_PAPER_HISTORY=true`：无论旧仓库变量为何，关闭新记录/存储裁剪、保留历史低相关论文。CLI 仍可独立配置限制。长期建议将完整归档与有限网页展示分离。
+- `COLLECTION_OVERLAP_HOURS` 默认 96，`ARXIV_MAX_PAGES` 默认 100，`ARXIV_PAGE_DELAY_SECONDS` 默认 5；分页上限或来源失败会记录 `collection_pending_since_iso`。检查 `stats.collection_complete`、`stats.source_stats` 与实际论文日期，不要把绿色 Actions 状态等同于全量数据。
+- `generated_at_iso` 仅代表本次输出时间；`collection_resume_from_iso` 记录最后完整采集的扫描起点，`collection_pending_since_iso` 记录待覆盖窗口。重叠回扫不会增加同一 ID 的新论文计数。
+- RSS 仅返回提供商当前 feed 的条目，无法保证补全已经退出 feed 的历史期刊文章。长断档需要另行按日期查询出版商或元数据 API。
+- arXiv 按版本 ID 保留记录，未进行不可逆的历史主键迁移。批量回溯数月应另行使用 OAI-PMH 等合适的接口。
+- 恢复脚本默认不把仓库内的示例数据当作最新快照；如果 cache 和 Pages 同时失效，从独立备份恢复 `.paper-cache/papers.json` 与 `.paper-cache/conference_papers.json` 后再运行。谨慎使用主动清空。

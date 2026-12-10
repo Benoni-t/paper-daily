@@ -82,9 +82,11 @@ def load_json(path: Path) -> dict[str, Any]:
 
 def write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
         f.write("\n")
+    temporary.replace(path)
 
 
 def json_size_bytes(data: dict[str, Any]) -> int:
@@ -522,10 +524,10 @@ def parse_arxiv_entries(xml_data: bytes, seed_topic: str = "") -> list[dict[str,
     return papers
 
 
-def fetch_arxiv_query(search_query: str, max_results: int, sort_by: str, sort_order: str, label: str) -> list[dict[str, Any]]:
+def fetch_arxiv_query(search_query: str, max_results: int, sort_by: str, sort_order: str, label: str, *, start: int = 0) -> list[dict[str, Any]]:
     params = {
         "search_query": search_query,
-        "start": "0",
+        "start": str(start),
         "max_results": str(max_results),
         "sortBy": sort_by,
         "sortOrder": sort_order,
@@ -552,19 +554,78 @@ def fetch_arxiv_query(search_query: str, max_results: int, sort_by: str, sort_or
             time.sleep(wait_seconds)
     else:
         raise RuntimeError(f"arXiv request failed: {last_error}")
-    return parse_arxiv_entries(xml_data)
+    entries = parse_arxiv_entries(xml_data)
+    if any("/api/errors" in str(p.get("paper_url", "")) for p in entries):
+        raise RuntimeError(f"arXiv API error for {label}")
+    return entries
 
 
-def fetch_arxiv(topic: Topic, max_results: int) -> list[dict[str, Any]]:
+def fetch_arxiv_window(
+    search_query: str,
+    max_results: int,
+    label: str,
+    cutoff: dt.datetime,
+) -> list[dict[str, Any]]:
+    """Page through descending activity dates until the requested window is covered.
+
+    Treat a page cap, repeated page or inconsistent ordering as an incomplete
+    fetch, not as success. The caller retains its checkpoint for a retry.
+    """
+    page_size = max(1, min(max_results, 1000))
+    max_pages = max(1, env_int("ARXIV_MAX_PAGES", 100))
+    delay = max(3.0, float(os.getenv("ARXIV_PAGE_DELAY_SECONDS", "5")))
+    result: list[dict[str, Any]] = []
+    fingerprints = set()
+    start = 0
+    previous_last = None
+    missing_date = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    for _ in range(max_pages):
+        page = fetch_arxiv_query(
+            search_query, page_size,
+            sort_by="lastUpdatedDate", sort_order="descending",
+            label=label, start=start,
+        )
+        if not page:
+            return dedupe_papers(result)
+
+        fingerprint = tuple(paper_key(p) for p in page)
+        if not all(fingerprint) or fingerprint in fingerprints:
+            raise RuntimeError(f"arXiv repeated or invalid page: {label}")
+        fingerprints.add(fingerprint)
+
+        dates = [paper_activity_datetime(p) for p in page]
+        if missing_date in dates:
+            raise RuntimeError(f"arXiv item without activity date: {label}")
+        if any(a < b for a, b in zip(dates, dates[1:])) or (
+            previous_last is not None and dates[0] > previous_last
+        ):
+            raise RuntimeError(f"arXiv result ordering changed: {label}")
+
+        result.extend(p for p, stamp in zip(page, dates) if stamp >= cutoff)
+        if dates[-1] < cutoff or len(page) < page_size:
+            return dedupe_papers(result)
+
+        previous_last = dates[-1]
+        start += len(page)
+        time.sleep(delay)
+
+    raise RuntimeError(f"arXiv pagination limit reached: {label}")
+
+
+def fetch_arxiv(
+    topic: Topic, max_results: int, cutoff: dt.datetime | None = None
+) -> list[dict[str, Any]]:
     sort_by = os.getenv("ARXIV_SORT_BY", "lastUpdatedDate").strip() or "lastUpdatedDate"
     topic_query = arxiv_query_for_topic(topic)
-    papers = fetch_arxiv_query(
-        topic_query,
-        max_results,
-        sort_by=sort_by,
-        sort_order="descending",
-        label=topic.name,
-    )
+    def query(search_query: str, limit: int, label: str) -> list[dict[str, Any]]:
+        if cutoff is not None:
+            return fetch_arxiv_window(search_query, limit, label, cutoff)
+        return fetch_arxiv_query(
+            search_query, limit, sort_by=sort_by,
+            sort_order="descending", label=label,
+        )
+
+    papers = query(topic_query, max_results, topic.name)
     if env_flag("ARXIV_EXPAND_CATEGORY_SEARCH", False) and topic.arxiv_categories:
         category_query = arxiv_category_query_for_topic(topic)
         if category_query != topic_query:
@@ -572,12 +633,8 @@ def fetch_arxiv(topic: Topic, max_results: int) -> list[dict[str, Any]]:
             if in_topic_delay > 0:
                 time.sleep(in_topic_delay)
             category_max_results = max(1, int(os.getenv("ARXIV_CATEGORY_MAX_RESULTS", str(max_results))))
-            category_papers = fetch_arxiv_query(
-                category_query,
-                category_max_results,
-                sort_by=sort_by,
-                sort_order="descending",
-                label=f"{topic.name} categories",
+            category_papers = query(
+                category_query, category_max_results, f"{topic.name} categories"
             )
             papers = dedupe_papers([*papers, *category_papers])
     for paper in papers:
@@ -1353,9 +1410,12 @@ def fetch_feed(source: SourceConfig, max_results: int) -> list[dict[str, Any]]:
     return [paper for paper in papers if paper.get("title")]
 
 
-def fetch_source_topic(source: SourceConfig, topic: Topic, max_results: int) -> list[dict[str, Any]]:
+def fetch_source_topic(
+    source: SourceConfig, topic: Topic, max_results: int,
+    cutoff: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
     if source.type == "arxiv":
-        return fetch_arxiv(topic, max_results)
+        return fetch_arxiv(topic, max_results, cutoff=cutoff)
     if source.type == "openalex":
         return fetch_openalex(topic, max_results, source)
     if source.type == "crossref":
@@ -1415,13 +1475,43 @@ def collection_cutoff(
     days: int,
     incremental_since_last_run: bool,
 ) -> tuple[dt.datetime, str]:
-    if incremental_since_last_run:
-        previous_run = parse_datetime(
-            str(existing_payload.get("generated_at_iso") or existing_payload.get("generated_at") or "")
-        )
-        if previous_run:
-            return previous_run, "incremental"
-    return now - dt.timedelta(days=max(0, days)), "lookback"
+    rolling_cutoff = now - dt.timedelta(days=max(0, days))
+    pending = parse_datetime(str(existing_payload.get("collection_pending_since_iso") or ""))
+    previous = parse_datetime(str(
+        existing_payload.get("collection_resume_from_iso")
+        or existing_payload.get("generated_at_iso")
+        or existing_payload.get("generated_at") or ""
+    ))
+    candidates = [rolling_cutoff]
+    if pending:
+        candidates.append(min(pending, now))
+    if incremental_since_last_run and previous:
+        overlap = dt.timedelta(hours=max(0, env_int("COLLECTION_OVERLAP_HOURS", 96)))
+        candidates.append(min(previous, now) - overlap)
+    return min(candidates), "incremental" if incremental_since_last_run and (previous or pending) else "lookback"
+
+
+def collection_checkpoint(
+    existing_payload: dict[str, Any], now: dt.datetime,
+    cutoff: dt.datetime, complete: bool,
+) -> dict[str, Any]:
+    """Record an unfinished interval without moving the last good watermark."""
+    previous = parse_datetime(str(
+        existing_payload.get("collection_resume_from_iso")
+        or existing_payload.get("generated_at_iso")
+        or existing_payload.get("generated_at") or ""
+    ))
+    pending = parse_datetime(str(existing_payload.get("collection_pending_since_iso") or ""))
+    if complete:
+        return {
+            "collection_resume_from_iso": now.isoformat(),
+            "collection_pending_since_iso": None,
+        }
+    earliest = min(cutoff, pending) if pending else cutoff
+    return {
+        "collection_resume_from_iso": (min(previous, now) if previous else now).isoformat(),
+        "collection_pending_since_iso": earliest.isoformat(),
+    }
 
 
 def keyword_score(topic: Topic, paper: dict[str, Any]) -> tuple[float, list[str]]:
@@ -1825,8 +1915,16 @@ def load_existing_payload(output_path: Path) -> dict[str, Any]:
     try:
         return load_json(output_path)
     except Exception as exc:
-        print(f"Warning: cannot read existing paper data, starting fresh: {exc}", file=sys.stderr)
-        return {}
+        raise RuntimeError(f"Cannot read existing paper data: {output_path}") from exc
+
+
+def same_summary_input(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    return (
+        previous.get("title") == current.get("title")
+        and previous.get("summary") == current.get("summary")
+        and (previous.get("best_match") or {}).get("topic_id")
+        == (current.get("best_match") or {}).get("topic_id")
+    )
 
 
 def merge_with_retained_papers(
@@ -1835,6 +1933,8 @@ def merge_with_retained_papers(
     now: dt.datetime,
     recent_history_days: int,
     active_conference_years_by_source: dict[str, set[int]] | None = None,
+    *,
+    preserve_all: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     existing_papers = existing_payload.get("papers", []) if isinstance(existing_payload, dict) else []
     existing_generated_at = str(existing_payload.get("generated_at_iso") or existing_payload.get("generated_at") or now.isoformat())
@@ -1857,6 +1957,9 @@ def merge_with_retained_papers(
             should_retain_conference_paper(paper, active_conference_years_by_source)
             and is_relevant_enough(paper, paper.get("best_match") or {})
         )
+        if preserve_all:
+            retained_by_key[key] = paper
+            continue
         if paper.get("source_type") == "conference" and active_conference_years_by_source is not None and not is_active_conference:
             dropped_low += 1
             continue
@@ -1875,6 +1978,11 @@ def merge_with_retained_papers(
         previous = retained_by_key.get(key)
         if previous:
             paper.setdefault("first_seen_at", previous.get("first_seen_at") or existing_generated_at)
+            if same_summary_input(previous, paper):
+                if previous.get("english_summary") and not paper.get("english_summary"):
+                    paper["english_summary"] = copy.deepcopy(previous["english_summary"])
+                if previous.get("chinese_summary") and not (paper.get("best_match") or {}).get("llm_reason"):
+                    paper["chinese_summary"] = copy.deepcopy(previous["chinese_summary"])
         else:
             paper.setdefault("first_seen_at", now_iso)
         paper["last_seen_at"] = now_iso
@@ -1959,6 +2067,11 @@ def collect(
     recent_history_days: int,
     clear_cache: bool,
 ) -> dict[str, Any]:
+    preserve_history = env_flag("PRESERVE_PAPER_HISTORY", False)
+    if preserve_history:
+        # The website is currently also the archive. Never silently trim it.
+        max_new_papers = max_stored_papers = max_data_bytes = 0
+        max_new_conference_papers = max_stored_conference_papers = 0
     default_config = load_json(config_path)
     config = load_issue_config(default_config)
     topics = parse_topics(config)
@@ -1975,6 +2088,11 @@ def collect(
         existing_conference_payload = migrated_conference_payload
     cached_conference_years_by_source = cached_conference_years(existing_conference_payload)
     cutoff, collection_mode = collection_cutoff(existing_payload, now, days, incremental_since_last_run)
+    backfill_days = max(days, env_int("DAILY_BACKFILL_DAYS", 14))
+    daily_backfill_cutoff = now - dt.timedelta(days=max(0, backfill_days))
+    # Fetch older pages only when the optional minimum-daily feature is enabled.
+    fetch_floor = min(cutoff, daily_backfill_cutoff) if env_int("MIN_DAILY_PAPERS", 8) > 0 else cutoff
+    print(f"Collection window: {cutoff.isoformat()} to {now.isoformat()}; API floor: {fetch_floor.isoformat()}", flush=True)
     all_candidates = []
     successful_fetches = 0
     failed_fetches = 0
@@ -2017,7 +2135,7 @@ def collect(
                     time.sleep(source_delay_seconds)
             print(f"Fetching {source.name} papers for topic: {topic.name}", flush=True)
             try:
-                topic_papers = fetch_source_topic(source, topic, max_per_topic)
+                topic_papers = fetch_source_topic(source, topic, max_per_topic, cutoff=fetch_floor)
                 all_candidates.extend(topic_papers)
                 successful_fetches += 1
                 source_stats[source.name]["successful_fetches"] += 1
@@ -2085,8 +2203,8 @@ def collect(
         all_candidates.append(copy.deepcopy(cached_paper))
         cached_conference_candidate_count += 1
 
-    if successful_fetches == 0 and failed_fetches > 0 and (existing_payload.get("papers") or existing_conference_payload.get("papers")):
-        print("All configured sources failed; preserving existing paper data.", file=sys.stderr)
+    if successful_fetches == 0 and failed_fetches > 0:
+        raise RuntimeError("All configured sources failed; refusing to overwrite historical data.")
 
     recent_papers = []
     daily_backfill_candidates = []
@@ -2094,8 +2212,6 @@ def collect(
     filtered_low_relevance = 0
     raw_daily_candidate_count = 0
     daily_outside_cutoff_count = 0
-    backfill_days = max(days, env_int("DAILY_BACKFILL_DAYS", 14))
-    daily_backfill_cutoff = now - dt.timedelta(days=max(0, backfill_days))
     highlight_sources = journal_highlight_source_names(config)
     for paper in dedupe_papers(all_candidates):
         is_conference_paper = paper.get("source_type") == "conference"
@@ -2191,9 +2307,27 @@ def collect(
         reverse=True,
     )
     summaries_by_id: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
+    existing_daily_keys = {paper_key(p) for p in existing_payload.get("papers", [])}
+    existing_conference_keys = {paper_key(p) for p in existing_conference_payload.get("papers", [])}
+    existing_by_key = {
+        paper_key(p): p
+        for p in [*existing_payload.get("papers", []), *existing_conference_payload.get("papers", [])]
+    }
+    config_unchanged = existing_payload.get("topics") == [topic.__dict__ for topic in topics]
     llm_jobs = []
-    for paper in recent_papers[:max_summaries]:
-        if not should_summarize_paper_with_llm(paper):
+    for paper in recent_papers:
+        previous = existing_by_key.get(paper_key(paper))
+        if (
+            config_unchanged and previous and same_summary_input(previous, paper)
+            and previous.get("chinese_summary")
+            and (previous.get("best_match") or {}).get("llm_reason")
+        ):
+            summaries_by_id[str(paper.get("id", ""))] = (
+                copy.deepcopy(previous["chinese_summary"]),
+                copy.deepcopy(previous["best_match"]),
+            )
+            continue
+        if len(llm_jobs) >= max(0, max_summaries) or not should_summarize_paper_with_llm(paper):
             continue
         best_topic = next(topic for topic in topics if topic.id == paper["best_match"]["topic_id"])
         llm_jobs.append((best_topic, paper))
@@ -2212,9 +2346,9 @@ def collect(
             summary, adjusted_match = summarize_with_llm(topic, paper, paper["best_match"])
             summaries_by_id[str(paper.get("id", ""))] = (summary, adjusted_match)
 
-    for index, paper in enumerate(recent_papers):
+    for paper in recent_papers:
         paper_id = str(paper.get("id", ""))
-        if index < max_summaries and paper_id in summaries_by_id:
+        if paper_id in summaries_by_id:
             summary, adjusted_match = summaries_by_id[paper_id]
             paper["chinese_summary"] = summary
             paper["best_match"] = adjusted_match
@@ -2225,7 +2359,8 @@ def collect(
     daily_recent_papers = [paper for paper in recent_papers if paper.get("source_type") != "conference"]
     conference_recent_papers = [paper for paper in recent_papers if paper.get("source_type") == "conference"]
     daily_merged_papers, daily_retention_stats = merge_with_retained_papers(
-        daily_recent_papers, existing_payload, now, recent_history_days
+        daily_recent_papers, existing_payload, now, recent_history_days,
+        preserve_all=preserve_history,
     )
     conference_merged_papers, conference_retention_stats = merge_with_retained_papers(
         conference_recent_papers,
@@ -2233,6 +2368,7 @@ def collect(
         now,
         recent_history_days,
         active_conference_years_by_source if conference_sources else None,
+        preserve_all=preserve_history,
     )
     daily_merged_papers.sort(key=lambda p: (p["best_match"]["score"], paper_activity_datetime(p)), reverse=True)
     conference_merged_papers.sort(key=lambda p: (p["best_match"]["score"], paper_activity_datetime(p)), reverse=True)
@@ -2268,6 +2404,7 @@ def collect(
         "conference_source_count": len(conference_sources),
         "cached_conference_candidate_count": cached_conference_candidate_count,
         "clear_cache": clear_cache,
+        "preserve_paper_history": preserve_history,
         **conference_enrichment_stats,
     }
 
@@ -2281,7 +2418,7 @@ def collect(
         "stats": {
             **base_stats,
             "paper_count": len(daily_merged_papers),
-            "new_paper_count": len(daily_recent_papers),
+            "new_paper_count": sum(paper_key(p) not in existing_daily_keys for p in daily_recent_papers),
             **daily_retention_stats,
         },
     }
@@ -2291,8 +2428,6 @@ def collect(
     payload["stats"].update(storage_stats)
     payload["stats"]["paper_count"] = len(trimmed_papers)
     payload["stats"]["data_bytes"] = json_size_bytes(payload)
-    write_json(output_path, payload)
-
     conference_payload = {
         "generated_at": email.utils.format_datetime(now),
         "generated_at_iso": now.isoformat(),
@@ -2303,7 +2438,7 @@ def collect(
         "stats": {
             **base_stats,
             "paper_count": len(conference_merged_papers),
-            "new_paper_count": len(conference_recent_papers),
+            "new_paper_count": sum(paper_key(p) not in existing_conference_keys for p in conference_recent_papers),
             **conference_retention_stats,
         },
     }
@@ -2317,6 +2452,20 @@ def collect(
     conference_payload["stats"].update(conference_storage_stats)
     conference_payload["stats"]["paper_count"] = len(conference_trimmed_papers)
     conference_payload["stats"]["data_bytes"] = json_size_bytes(conference_payload)
+    complete = not (
+        failed_fetches
+        or (max_new_papers > 0 and daily_candidate_paper_count > max_new_papers)
+        or (max_new_conference_papers > 0 and conference_candidate_paper_count > max_new_conference_papers)
+        or storage_stats["storage_trimmed_count"]
+        or conference_storage_stats["storage_trimmed_count"]
+    )
+    checkpoint = collection_checkpoint(existing_payload, now, cutoff, complete)
+    for item in (payload, conference_payload):
+        item.update(checkpoint)
+        item["stats"]["collection_complete"] = complete
+        item["stats"]["data_bytes"] = json_size_bytes(item)
+    print(f"Collection complete: {complete}; checkpoint: {checkpoint}", flush=True)
+    write_json(output_path, payload)
     write_json(conference_output_path, conference_payload)
     return payload
 
