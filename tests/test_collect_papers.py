@@ -14,6 +14,8 @@ from scripts.collect_papers import (
     cached_conference_years,
     collect,
     collection_cutoff,
+    collection_checkpoint,
+    fetch_arxiv_window,
     conference_abstract_sources,
     default_conference_years,
     enrich_conference_paper_from_arxiv,
@@ -597,7 +599,8 @@ class RetentionTest(unittest.TestCase):
         )
 
         self.assertEqual(mode, "incremental")
-        self.assertEqual(cutoff, dt.datetime(2026, 5, 27, 22, tzinfo=dt.timezone.utc))
+        # A manual/rolling lookback is a minimum even if the cache is newer.
+        self.assertEqual(cutoff, dt.datetime(2026, 5, 21, 22, tzinfo=dt.timezone.utc))
 
     def test_collection_cutoff_falls_back_to_lookback(self) -> None:
         now = dt.datetime(2026, 5, 28, 22, tzinfo=dt.timezone.utc)
@@ -605,6 +608,94 @@ class RetentionTest(unittest.TestCase):
 
         self.assertEqual(mode, "lookback")
         self.assertEqual(cutoff, dt.datetime(2026, 5, 21, 22, tzinfo=dt.timezone.utc))
+
+
+    def test_collection_gap_and_overlap(self) -> None:
+        now = dt.datetime(2026, 12, 10, 4, tzinfo=dt.timezone.utc)
+        with mock.patch.dict(os.environ, {"COLLECTION_OVERLAP_HOURS": "96"}):
+            cutoff, mode = collection_cutoff(
+                {"generated_at_iso": "2026-12-05T04:00:00+00:00"},
+                now, 4, True,
+            )
+        self.assertEqual(mode, "incremental")
+        self.assertEqual(cutoff, dt.datetime(2026, 12, 1, 4, tzinfo=dt.timezone.utc))
+
+    def test_failed_checkpoint_does_not_advance_or_drift(self) -> None:
+        now = dt.datetime(2026, 12, 10, 4, tzinfo=dt.timezone.utc)
+        old = {"generated_at_iso": "2026-12-05T04:00:00+00:00"}
+        with mock.patch.dict(os.environ, {"COLLECTION_OVERLAP_HOURS": "96"}):
+            cutoff, _ = collection_cutoff(old, now, 4, True)
+            failed = collection_checkpoint(old, now, cutoff, False)
+            tomorrow = now + dt.timedelta(days=1)
+            retry, _ = collection_cutoff(failed, tomorrow, 4, True)
+        self.assertEqual(retry, cutoff)
+        self.assertEqual(failed["collection_resume_from_iso"], old["generated_at_iso"])
+        self.assertEqual(failed["collection_pending_since_iso"], cutoff.isoformat())
+        recovered = collection_checkpoint(failed, tomorrow, retry, True)
+        self.assertEqual(recovered["collection_resume_from_iso"], tomorrow.isoformat())
+        self.assertIsNone(recovered["collection_pending_since_iso"])
+
+    def test_arxiv_pagination_covers_cutoff(self) -> None:
+        cutoff = dt.datetime(2026, 12, 5, tzinfo=dt.timezone.utc)
+        pages = [
+            [paper("a", "high", "2026-12-08"), paper("b", "high", "2026-12-06")],
+            [paper("c", "high", "2026-12-05"), paper("d", "high", "2026-12-04")],
+        ]
+        with (
+            mock.patch("scripts.collect_papers.fetch_arxiv_query", side_effect=pages) as fetch,
+            mock.patch("scripts.collect_papers.time.sleep"),
+        ):
+            result = fetch_arxiv_window("cat:quant-ph", 2, "test", cutoff)
+        self.assertEqual([p["id"] for p in result], ["a", "b", "c"])
+        self.assertEqual([x.kwargs["start"] for x in fetch.call_args_list], [0, 2])
+
+    def test_arxiv_pagination_cap_is_not_success(self) -> None:
+        cutoff = dt.datetime(2026, 12, 5, tzinfo=dt.timezone.utc)
+        with (
+            mock.patch.dict(os.environ, {"ARXIV_MAX_PAGES": "1"}),
+            mock.patch("scripts.collect_papers.fetch_arxiv_query", return_value=[
+                paper("a", "high", "2026-12-08")
+            ]),
+            mock.patch("scripts.collect_papers.time.sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "pagination limit"):
+                fetch_arxiv_window("cat:quant-ph", 1, "test", cutoff)
+
+    def test_arxiv_repeated_page_is_not_success(self) -> None:
+        cutoff = dt.datetime(2026, 12, 5, tzinfo=dt.timezone.utc)
+        with (
+            mock.patch.dict(os.environ, {"ARXIV_MAX_PAGES": "3"}),
+            mock.patch("scripts.collect_papers.fetch_arxiv_query", return_value=[
+                paper("a", "high", "2026-12-08")
+            ]),
+            mock.patch("scripts.collect_papers.time.sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "repeated"):
+                fetch_arxiv_window("cat:quant-ph", 1, "test", cutoff)
+
+    def test_preserve_history_keeps_old_low_relevance(self) -> None:
+        now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
+        old = paper("old", "low", "2026-05-01")
+        old["first_seen_at"] = "2026-05-01T00:00:00+00:00"
+        merged, stats = merge_with_retained_papers(
+            [], {"papers": [old]}, now, 45, preserve_all=True,
+        )
+        self.assertEqual([p["id"] for p in merged], ["old"])
+        self.assertEqual(stats["dropped_low_relevance_count"], 0)
+
+    def test_merge_retains_existing_summaries_on_overlap(self) -> None:
+        now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
+        old = paper("same", "high", "2026-12-01")
+        old.update({"summary": "same text", "chinese_summary": {"method": "original"},
+                    "english_summary": {"method": "original"}, "first_seen_at": "2026-12-01"})
+        fresh = paper("same", "high", "2026-12-01")
+        fresh["summary"] = "same text"
+        merged, _ = merge_with_retained_papers(
+            [fresh], {"papers": [old]}, now, 45, preserve_all=True,
+        )
+        self.assertEqual(merged[0]["chinese_summary"], old["chinese_summary"])
+        self.assertEqual(merged[0]["english_summary"], old["english_summary"])
+        self.assertEqual(merged[0]["first_seen_at"], old["first_seen_at"])
 
     def test_storage_trim_removes_low_then_oldest(self) -> None:
         payload = {

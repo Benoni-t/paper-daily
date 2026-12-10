@@ -4,15 +4,17 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "0 22 * * *"
+    # arXiv announces at 20:00 US Eastern, Sunday through Thursday.
+    - cron: "37 21 * * *"
+      timezone: "America/New_York"
   workflow_dispatch:
     inputs:
       lookback_days:
-        description: "首次初始化要回看最近几天的论文"
+        description: "至少回溯的天数；自动覆盖未完成的采集窗口"
         required: false
-        default: "14"
+        default: "7"
       clear_cache:
-        description: "是否清空历史缓存后重新生成论文列表"
+        description: "主动重建论文库（默认保留历史；先保存快照）"
         required: false
         default: "false"
   issues:
@@ -58,28 +60,38 @@ jobs:
           restore-keys: |
             paper-data-
 
+      - name: Run offline regression tests
+        run: python -m unittest discover -s tests
+
       - name: Hydrate cached paper data
-        run: |
-          mkdir -p web/data
-          if [ -f .paper-cache/papers.json ]; then
-            cp .paper-cache/papers.json web/data/papers.json
-          fi
-          if [ -f .paper-cache/conference_papers.json ]; then
-            cp .paper-cache/conference_papers.json web/data/conference_papers.json
-          fi
+        env:
+          ALLOW_MISSING_HISTORY: ${{ github.event_name == 'workflow_dispatch' && inputs.clear_cache == 'true' && 'true' || 'false' }}
+        run: python scripts/restore_history.py
+
+      - name: Backup historical paper data
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-history-before-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            web/data/papers.json
+            web/data/conference_papers.json
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Collect papers
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONFIG_ISSUE_TITLE: Research Interests
-          LOOKBACK_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.lookback_days || github.event_name == 'schedule' && (vars.LOOKBACK_DAYS || '1') || vars.LOOKBACK_DAYS || '14' }}
+          LOOKBACK_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.lookback_days || vars.LOOKBACK_DAYS || '4' }}
           MAX_PER_TOPIC: ${{ vars.MAX_PER_TOPIC || '300' }}
           MAX_SUMMARIES: ${{ vars.MAX_SUMMARIES || '25' }}
-          MAX_NEW_PAPERS: ${{ vars.MAX_NEW_PAPERS || '1000' }}
-          MAX_STORED_PAPERS: ${{ vars.MAX_STORED_PAPERS || '1000' }}
-          MAX_NEW_CONFERENCE_PAPERS: ${{ vars.MAX_NEW_CONFERENCE_PAPERS || '50' }}
-          MAX_STORED_CONFERENCE_PAPERS: ${{ vars.MAX_STORED_CONFERENCE_PAPERS || '300' }}
-          MAX_DATA_BYTES: ${{ vars.MAX_DATA_BYTES || '8388608' }}
+          # Preserve the complete accumulated archive; limits below remain available to local CLI users.
+          PRESERVE_PAPER_HISTORY: "true"
+          MAX_NEW_PAPERS: ${{ vars.MAX_NEW_PAPERS || '0' }}
+          MAX_STORED_PAPERS: ${{ vars.MAX_STORED_PAPERS || '0' }}
+          MAX_NEW_CONFERENCE_PAPERS: ${{ vars.MAX_NEW_CONFERENCE_PAPERS || '0' }}
+          MAX_STORED_CONFERENCE_PAPERS: ${{ vars.MAX_STORED_CONFERENCE_PAPERS || '0' }}
+          MAX_DATA_BYTES: ${{ vars.MAX_DATA_BYTES || '0' }}
           RECENT_HISTORY_DAYS: ${{ vars.RECENT_HISTORY_DAYS || '45' }}
           PAPER_SOURCES: ${{ vars.PAPER_SOURCES || '' }}
           CONTACT_EMAIL: ${{ vars.CONTACT_EMAIL || '' }}
@@ -98,8 +110,12 @@ jobs:
           ARXIV_IN_TOPIC_DELAY_SECONDS: ${{ vars.ARXIV_IN_TOPIC_DELAY_SECONDS || '5' }}
           ARXIV_RETRY_THROTTLED: ${{ vars.ARXIV_RETRY_THROTTLED || 'true' }}
           ARXIV_RETRIES: ${{ vars.ARXIV_RETRIES || '5' }}
-          MIN_DAILY_PAPERS: ${{ vars.MIN_DAILY_PAPERS || '100' }}
-          DAILY_BACKFILL_DAYS: ${{ vars.DAILY_BACKFILL_DAYS || '21' }}
+          # Do not fill an artificial daily quota with already-seen papers.
+          MIN_DAILY_PAPERS: "0"
+          DAILY_BACKFILL_DAYS: ${{ vars.DAILY_BACKFILL_DAYS || '7' }}
+          COLLECTION_OVERLAP_HOURS: ${{ vars.COLLECTION_OVERLAP_HOURS || '96' }}
+          ARXIV_MAX_PAGES: ${{ vars.ARXIV_MAX_PAGES || '100' }}
+          ARXIV_PAGE_DELAY_SECONDS: ${{ vars.ARXIV_PAGE_DELAY_SECONDS || '5' }}
           MAX_CONFERENCE_ABSTRACT_ENRICHMENTS: ${{ vars.MAX_CONFERENCE_ABSTRACT_ENRICHMENTS || vars.MAX_CONFERENCE_ARXIV_ENRICHMENTS || '50' }}
           CONFERENCE_ABSTRACT_SOURCES: ${{ vars.CONFERENCE_ABSTRACT_SOURCES || 'arxiv,openalex,crossref' }}
           CONFERENCE_ABSTRACT_DELAY_SECONDS: ${{ vars.CONFERENCE_ABSTRACT_DELAY_SECONDS || vars.CONFERENCE_ARXIV_DELAY_SECONDS || '3' }}
@@ -112,8 +128,9 @@ jobs:
           SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
           CUSTOM_FEED_HEADERS: ${{ secrets.CUSTOM_FEED_HEADERS }}
           CUSTOM_FEED_BEARER_TOKEN: ${{ secrets.CUSTOM_FEED_BEARER_TOKEN }}
-          CLEAR_PAPER_CACHE: ${{ github.event_name == 'workflow_dispatch' && inputs.clear_cache || (github.event_name == 'push' || github.event_name == 'issues') && 'true' || vars.CLEAR_PAPER_CACHE || 'false' }}
-          INCREMENTAL_SINCE_LAST_RUN: ${{ github.event_name == 'schedule' && 'true' || vars.INCREMENTAL_SINCE_LAST_RUN || 'false' }}
+          CLEAR_PAPER_CACHE: ${{ github.event_name == 'workflow_dispatch' && inputs.clear_cache == 'true' && 'true' || 'false' }}
+          # Manual lookback is a minimum, never a reason to skip a pending interval.
+          INCREMENTAL_SINCE_LAST_RUN: "true"
           LLM_CONCURRENCY: ${{ vars.LLM_CONCURRENCY || '2' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL || secrets.LLM_BASE_URL }}
@@ -133,6 +150,16 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: python scripts/add_english_summaries.py
+
+      - name: Backup updated paper data
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-history-after-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            web/data/papers.json
+            web/data/conference_papers.json
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Stage paper data cache
         run: |
