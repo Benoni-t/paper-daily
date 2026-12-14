@@ -4,8 +4,8 @@ on:
   push:
     branches: [main]
   schedule:
-    # Refresh at 05:00 in Trento, including after daylight-saving changes.
-    - cron: "0 5 * * *"
+    # Refresh at 05:07 in Trento, off the top of the hour.
+    - cron: "7 5 * * *"
       timezone: "Europe/Rome"
   workflow_dispatch:
     inputs:
